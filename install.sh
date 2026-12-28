@@ -12,6 +12,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 [ "$(uname)" = "Darwin" ] || { echo "Veglia is a macOS app." >&2; exit 1; }
+[ "$(sw_vers -productVersion | cut -d. -f1)" -ge 12 ] || { echo "Veglia needs macOS 12 or newer." >&2; exit 1; }
 
 echo "Downloading the latest Veglia…"
 curl -fsSL -o "$TMP/Veglia.zip" "https://github.com/$REPO/releases/latest/download/Veglia.zip"

@@ -8,8 +8,8 @@
 // with an indicator in the menu bar.
 //
 // What it watches:
-//   • known command-line agents (Claude Code, Codex CLI, Gemini CLI, …) — automatically,
-//     see `knownAgents`; any of them can be unticked in the menu;
+//   • known command-line agents (Claude Code, Codex CLI, Gemini CLI, …) open in a terminal,
+//     even while they wait for a message, see AgentScan.swift; any can be unticked;
 //   • any windowed app ticked under "Watch apps" (renders, exports);
 //   • optionally any open terminal (off by default: many people keep a terminal open
 //     all day, and the Mac would never sleep).
@@ -25,32 +25,10 @@ private enum Pref {
     static let alwaysOn = "alwaysOn"              // stay awake always
     static let keepDisplay = "keepDisplay"        // keep the display on
     static let watched = "watchedApps"            // bundle ids of windowed apps to watch
-    static let disabledAgents = "disabledAgents"  // ids from knownAgents the user unticked
+    static let disabledAgents = "disabledAgents"  // ids from AgentScan.known the user unticked
     static let terminals = "watchTerminals"       // hold while any terminal is open
     static let lidMode = "lidMode"                // work with the lid closed (needs the system helper)
 }
-
-/// Known command-line agents: settings id, menu name, process names.
-/// A process name is the basename of the first word of the command line, or of the
-/// second word for node/python/bun scripts (so `node …/gemini.js` is recognised as gemini).
-private let knownAgents: [(id: String, name: String, procs: [String])] = [
-    ("claude",   "Claude Code",         ["claude"]),
-    ("codex",    "Codex CLI",           ["codex"]),
-    ("gemini",   "Gemini CLI",          ["gemini"]),
-    ("copilot",  "GitHub Copilot CLI",  ["copilot", "github-copilot-cli"]),
-    ("cursor",   "Cursor Agent",        ["cursor-agent"]),
-    ("aider",    "Aider",               ["aider"]),
-    ("opencode", "OpenCode",            ["opencode"]),
-    ("amp",      "Amp",                 ["amp"]),
-    ("goose",    "Goose",               ["goose"]),
-    ("qwen",     "Qwen Code",           ["qwen"]),
-    ("kimi",     "Kimi CLI",            ["kimi"]),
-    ("grok",     "Grok CLI",            ["grok"]),
-    ("continue", "Continue CLI",        ["cn"]),
-    ("kiro",     "Kiro CLI",            ["kiro-cli", "kiro"]),
-    ("crush",    "Crush",               ["crush"]),
-    ("cline",    "Cline CLI",           ["cline"]),
-]
 
 /// Terminal apps that count as "a terminal is open".
 private let terminalBundles: Set<String> = [
@@ -61,7 +39,7 @@ private let terminalBundles: Set<String> = [
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
-    private let menu = NSMenu()
+    fileprivate let menu = NSMenu()
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let agentsItem = NSMenuItem(title: L.t(.watchAgents), action: nil, keyEquivalent: "")
     private let agentsMenu = NSMenu()
@@ -74,6 +52,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let loginItem = NSMenuItem(title: L.t(.launchAtLogin), action: #selector(toggleLogin), keyEquivalent: "")
     private let languageItem = NSMenuItem(title: L.t(.language), action: nil, keyEquivalent: "")
     private let languageMenu = NSMenu()
+    private let batteryItem = NSMenuItem(title: L.t(.batteryMenu), action: nil, keyEquivalent: "")
+    fileprivate let batteryMenu = NSMenu()
     private let supportItem = NSMenuItem(title: L.t(.support), action: #selector(openSupport), keyEquivalent: "")
     private let quitItem = NSMenuItem(title: L.t(.quit), action: #selector(quit), keyEquivalent: "q")
 
@@ -110,7 +90,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // the directory: flag present → `pmset disablesleep 1`, absent → 0. See lid/install-helper.sh.
     private var flagDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("Veglia", isDirectory: true)
+        // A test build has its own bundle id and must not touch the flag of the installed copy.
+        let id = Bundle.main.bundleIdentifier ?? "com.rosathings.veglia"
+        return base.appendingPathComponent(id == "com.rosathings.veglia" ? "Veglia" : id, isDirectory: true)
     }
     private var flagFile: URL { flagDir.appendingPathComponent("lid-awake") }
     private var helperInstalled: Bool {
@@ -137,6 +119,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
             menu.addItem(item)
         }
+        batteryItem.submenu = batteryMenu
+        batteryMenu.delegate = self
+        menu.addItem(batteryItem)
         menu.addItem(.separator())
         // Language submenu: "Same as system" plus 20 languages by their native names. Built once.
         languageItem.submenu = languageMenu
@@ -162,9 +147,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         applyLanguage()
 
+        quitOnSIGTERM()
+        addEditShortcuts()
+        Alerts.shared.start()
         check()
         // Every 5 seconds see which agents and watched apps are alive. Cheap.
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.check() }
+        #if TESTING
+        DispatchQueue.main.async { self.showForPicture() }
+        #endif
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -174,40 +165,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: — what we watch
-
-    /// Names of running agents from `knownAgents` (minus the unticked ones).
-    /// One `ps` call per check. The helper process `claude --chrome-native-host` (the bridge
-    /// to the Chrome extension) is ignored: it is always there and does no work.
-    private func runningAgents() -> [String] {
-        let ps = Process()
-        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
-        ps.arguments = ["-axo", "command="]
-        let pipe = Pipe()
-        ps.standardOutput = pipe
-        ps.standardError = FileHandle.nullDevice
-        do { try ps.run() } catch { return [] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        ps.waitUntilExit()
-        guard let text = String(data: data, encoding: .utf8) else { return [] }
-
-        let interpreters: Set<String> = ["node", "python", "python3", "bun", "deno", "uv", "npx"]
-        var seen = Set<String>()
-        for line in text.split(separator: "\n") {
-            if line.contains("chrome-native-host") { continue }
-            let tokens = line.split(separator: " ", maxSplits: 2)
-            guard let first = tokens.first else { continue }
-            var names = [(String(first) as NSString).lastPathComponent]
-            if interpreters.contains(names[0]), tokens.count > 1 {
-                let second = (String(tokens[1]) as NSString).lastPathComponent
-                names.append((second as NSString).deletingPathExtension)
-            }
-            for name in names { seen.insert(name) }
-        }
-        let disabled = disabledAgents
-        return knownAgents
-            .filter { !disabled.contains($0.id) && !$0.procs.filter { seen.contains($0) }.isEmpty }
-            .map { $0.name }
-    }
 
     /// Ordinary windowed apps (what shows in the Dock), excluding Veglia itself.
     private func regularApps() -> [NSRunningApplication] {
@@ -232,16 +189,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: — holding the system awake
 
     private func check() {
-        activeAgents = runningAgents()
+        // If `ps` fails, keep the previous answer: a hiccup must not put a working Mac to sleep.
+        if let list = AgentScan.processList() {
+            activeAgents = AgentScan.running(in: list, disabled: disabledAgents)
+        }
         runningWatched = watchedRunning()
         terminalOpen = watchTerminals && anyTerminalRunning()
-        let wanted = alwaysOn || !activeAgents.isEmpty || !runningWatched.isEmpty || terminalOpen
+        var wanted = alwaysOn || !activeAgents.isEmpty || !runningWatched.isEmpty || terminalOpen
+        let power = Power.read()
+        let threshold = batteryAlerts.step(power, holding: wanted)
+        var lastCall = false
+        lastCall = applyLidGuard(power, &wanted)
+        // One message at a time: the last call before sleep replaces the ordinary warning.
+        if let percent = power?.percent, lastCall || threshold != nil {
+            Alerts.shared.send(lastCall ? .sleep : .low, percent: percent)
+        }
         if wanted && !holding { hold() }
         if !wanted && holding { release() }
         // The display setting may have changed on the fly: re-create the assertions.
         if holding && ((displayAssertion != 0) != keepDisplay) { release(); hold() }
         syncLidFlag()
+        // The helper needs a moment to allow sleep again, so this waits for it across checks.
+        if lidGuard.paused && !sleepRequested && !Power.sleepDisabled {
+            sleepRequested = true
+            Power.sleepNow()
+        }
         updateIcon()
+    }
+
+    private var batteryAlerts = BatteryAlerts()
+
+    private var lidGuard = LidGuard()
+    private var sleepRequested = false
+    private var termSignal: DispatchSourceSignal?
+
+    /// Lets go of the Mac when the battery is nearly empty under a closed lid.
+    /// True when the last warning before sleep is due.
+    private func applyLidGuard(_ power: PowerReading?, _ wanted: inout Bool) -> Bool {
+        let action = lidGuard.step(power, working: wanted && lidMode && helperInstalled, now: Date())
+        if lidGuard.paused { wanted = false } else { sleepRequested = false }
+        return action == .announce
+    }
+
+    /// The helper lets the Mac sleep once the process named in the flag is gone, so a crash
+    /// cannot leave a closed Mac awake. Helpers installed by earlier versions lack this.
+    private var helperCurrent: Bool {
+        let script = try? String(contentsOfFile: "/Library/PrivilegedHelperTools/veglia-lid.sh", encoding: .utf8)
+        return helperInstalled && (script?.contains("veglia-lid 2") ?? false)
+    }
+
+    /// `pkill` (used by the installer) skips applicationWillTerminate; quit properly instead.
+    private func quitOnSIGTERM() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { NSApp.terminate(nil) }
+        source.resume()
+        termSignal = source
     }
 
     /// The lid-helper flag exists exactly while the lid mode is on and we are holding.
@@ -250,6 +253,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let want = lidMode && holding && helperInstalled
         let fm = FileManager.default
         let exists = fm.fileExists(atPath: flagFile.path)
+        let pid = String(ProcessInfo.processInfo.processIdentifier)
+        if want {
+            if (try? String(contentsOf: flagFile, encoding: .utf8)) != pid {
+                try? fm.createDirectory(at: flagDir, withIntermediateDirectories: true)
+                try? pid.write(to: flagFile, atomically: true, encoding: .utf8)
+            }
+            return
+        }
         if want && !exists {
             try? fm.createDirectory(at: flagDir, withIntermediateDirectories: true)
             fm.createFile(atPath: flagFile.path, contents: Data())
@@ -260,8 +271,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func hold() {
         let reason = "Veglia: an agent or a watched app is running" as CFString
-        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
-                                    IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &systemAssertion)
+        let result = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                                 IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &systemAssertion)
+        // Refused by the system: do not light the candle, the next check tries again.
+        guard result == kIOReturnSuccess else { systemAssertion = 0; return }
         if keepDisplay {
             IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
                                         IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &displayAssertion)
@@ -293,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Status line: who exactly is holding the Mac.
     private func statusText() -> String {
+        if lidGuard.paused { return L.t(.batteryIdle) }
         guard holding else { return L.t(.idle) }
         var who = activeAgents + runningWatched
         if terminalOpen { who.append(L.t(.terminalName)) }
@@ -320,7 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         agentsMenu.addItem(.separator())
         let disabled = disabledAgents
         let active = Set(activeAgents)
-        for agent in knownAgents {
+        for agent in AgentScan.known {
             let title = (active.contains(agent.name) ? "● " : "") + agent.name
             let item = NSMenuItem(title: title, action: #selector(toggleAgent(_:)), keyEquivalent: "")
             item.target = self
@@ -370,6 +384,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// "Battery warnings" submenu: this Mac always, Telegram and a script when set up.
+    private func rebuildBatteryMenu() {
+        batteryMenu.removeAllItems()
+        let add = { (title: String, action: Selector?, on: Bool) in
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = action == nil ? nil : self
+            item.isEnabled = action != nil
+            item.state = on ? .on : .off
+            self.batteryMenu.addItem(item)
+        }
+        batteryMenu.autoenablesItems = false
+        add(L.t(.batteryHint), nil, false)
+        batteryMenu.addItem(.separator())
+        add(L.t(.batteryMac), nil, true)
+        add(L.t(.batteryTelegram), #selector(setUpTelegram), Alerts.shared.telegramOn)
+        let script = Alerts.shared.script.map { ": " + ($0 as NSString).lastPathComponent } ?? ""
+        add(script.isEmpty ? L.t(.batteryScript) : L.t(.batteryScript).replacingOccurrences(of: "…", with: "") + script,
+            #selector(toggleScript), !script.isEmpty)
+        batteryMenu.addItem(.separator())
+        add(L.t(.batteryTest), #selector(testAlert), false)
+    }
+
+    /// A menu bar app has no Edit menu, and without one ⌘V does not work in text fields.
+    private func addEditShortcuts() {
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let holder = NSMenuItem()
+        holder.submenu = edit
+        let main = NSMenu()
+        main.addItem(holder)
+        NSApp.mainMenu = main
+    }
+
     /// Re-applies every title in the current language. Called at launch and after a language change.
     private func applyLanguage() {
         agentsItem.title = L.t(.watchAgents)
@@ -381,6 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loginItem.title = L.t(.launchAtLogin)
         languageItem.title = L.t(.language)
         languageMenu.items.first?.title = L.t(.systemLanguage)
+        batteryItem.title = L.t(.batteryMenu)
         supportItem.title = L.t(.support)
         quitItem.title = L.t(.quit)
         updateIcon()
@@ -389,6 +440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         if menu === agentsMenu { rebuildAgentsMenu(); return }
         if menu === appsMenu { rebuildAppsMenu(); return }
+        if menu === batteryMenu { rebuildBatteryMenu(); return }
         if menu === languageMenu {
             let current = L.override ?? ""
             for item in languageMenu.items { item.state = (item.representedObject as? String) == current ? .on : .off }
@@ -454,7 +506,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        if !helperInstalled && !installHelper() {
+        let ready = helperCurrent
+        if !ready && !installHelper() {
             let fail = NSAlert()
             fail.messageText = L.t(.lidFailed)
             fail.alertStyle = .critical
@@ -477,6 +530,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
         if let error = error { NSLog("Veglia: helper install failed: \(error)"); return false }
         return result != nil && helperInstalled
+    }
+
+    @objc private func setUpTelegram() {
+        let token = NSSecureTextField(frame: NSRect(x: 0, y: 32, width: 300, height: 24))
+        token.placeholderString = "Token"
+        let chat = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        chat.placeholderString = "Chat ID"
+        chat.stringValue = Alerts.shared.chat ?? ""
+        let fields = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 56))
+        fields.addSubview(token)
+        fields.addSubview(chat)
+        token.nextKeyView = chat
+
+        let alert = NSAlert()
+        alert.messageText = "Telegram"
+        alert.informativeText = L.t(.telegramText)
+        alert.accessoryView = fields
+        alert.addButton(withTitle: L.t(.save))
+        alert.addButton(withTitle: L.t(.cancel))
+        if Alerts.shared.telegramOn { alert.addButton(withTitle: L.t(.disconnect)) }
+        alert.window.initialFirstResponder = token
+        NSApp.activate(ignoringOtherApps: true)
+        let answer = alert.runModal()
+        if answer == .alertThirdButtonReturn { Alerts.shared.disconnectTelegram(); return }
+        guard answer == .alertFirstButtonReturn else { return }
+
+        // Kept only if a test message really arrives.
+        let newToken = token.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newChat = chat.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        Telegram.send("🕯 Veglia", token: newToken, chat: newChat) { ok in
+            let saved = ok && Alerts.shared.connectTelegram(token: newToken, chat: newChat)
+            let result = NSAlert()
+            result.messageText = L.t(saved ? .telegramOK : .telegramFailed)
+            result.alertStyle = saved ? .informational : .warning
+            NSApp.activate(ignoringOtherApps: true)
+            result.runModal()
+        }
+    }
+
+    @objc private func toggleScript() {
+        if Alerts.shared.script != nil { Alerts.shared.script = nil; return }
+        let panel = NSOpenPanel()
+        panel.message = L.t(.scriptHint)
+        panel.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url { Alerts.shared.script = url.path }
+    }
+
+    @objc private func testAlert() {
+        Alerts.shared.send(.low, percent: Power.read()?.percent ?? 100)
     }
 
     @objc private func toggleAlways() {
@@ -508,6 +611,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quit() { NSApp.terminate(nil) }
 }
+
+#if TESTING
+extension AppDelegate {
+    /// VEGLIA_SHOW=menu|battery pops the menu up for a few seconds and prints its window number.
+    func showForPicture() {
+        guard let what = ProcessInfo.processInfo.environment["VEGLIA_SHOW"] else { return }
+        let target = what == "battery" ? batteryMenu : menu
+        let timer = Timer(timeInterval: 1, repeats: false) { _ in
+            let me = ProcessInfo.processInfo.processIdentifier
+            let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+            for w in all where w[kCGWindowOwnerPID as String] as? Int32 == me {
+                print("WINDOW", w[kCGWindowNumber as String] ?? "", w[kCGWindowLayer as String] ?? "", w[kCGWindowBounds as String] ?? "")
+            }
+            fflush(stdout)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        let close = Timer(timeInterval: 4, repeats: false) { _ in target.cancelTracking(); NSApp.terminate(nil) }
+        RunLoop.main.add(close, forMode: .common)
+        let top = NSScreen.main?.visibleFrame ?? .zero
+        target.popUp(positioning: nil, at: NSPoint(x: top.minX + 40, y: top.maxY - 40), in: nil)
+    }
+}
+#endif
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
