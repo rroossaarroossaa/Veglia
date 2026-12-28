@@ -50,7 +50,17 @@ It downloads the latest release into */Applications*, clears the quarantine flag
 brew install --cask rroossaarroossaa/tap/veglia
 ```
 
-**By hand:** download `Veglia.zip` from the [latest release](../../releases/latest), unzip, drag `Veglia.app` into *Applications*. On the first launch macOS will say the developer cannot be verified, because Veglia is not signed with a paid Apple certificate: right-click the app, choose *Open*, then *Open* again. This happens once.
+The first launch needs your permission, see below.
+
+**By hand:** download `Veglia.zip` from the [latest release](../../releases/latest), unzip, drag `Veglia.app` into *Applications*, then allow the first launch as described below.
+
+**First launch.** Veglia is not signed with a paid Apple certificate, so macOS blocks the first launch if you installed it by hand or with Homebrew. To allow it:
+
+1. Open Veglia and close the warning (*Done*, not *Move to Trash*).
+2. Open *System Settings → Privacy & Security*, scroll down to the message about Veglia and click *Open Anyway*.
+3. Confirm with your password or Touch ID.
+
+On macOS 14 and older there is a shortcut: right-click the app, choose *Open*, then *Open* again. Either way it happens once per version.
 
 A candle appears in the menu bar. That is the whole interface.
 
